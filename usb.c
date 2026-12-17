@@ -16,6 +16,22 @@ MODULE_PARM_DESC(switch_usb_mode,
 
 static void rtw89_usb_read_port_complete(struct urb *urb);
 
+static void rtw89_usb_set_unplugged(struct rtw89_dev *rtwdev)
+{
+	struct rtw89_usb *rtwusb = rtw89_usb_priv(rtwdev);
+
+	set_bit(RTW89_FLAG_UNPLUGGED, rtwdev->flags);
+
+	if (!test_bit(RTW89_FLAG_PROBE_DONE, rtwdev->flags) ||
+	    !rtwusb->intf ||
+	    rtwusb->intf->condition != USB_INTERFACE_BOUND ||
+	    atomic_xchg(&rtwusb->reset_queued, 1))
+		return;
+
+	rtw89_warn(rtwdev, "USB I/O failed, resetting device\n");
+	usb_queue_reset_device(rtwusb->intf);
+}
+
 static void __rtw89_usb_vendorreq(struct rtw89_dev *rtwdev, u32 addr,
 				  void *data, u16 len, u8 reqtype, bool warn)
 {
@@ -56,7 +72,7 @@ static void __rtw89_usb_vendorreq(struct rtw89_dev *rtwdev, u32 addr,
 		}
 
 		if (ret == -ESHUTDOWN || ret == -ENODEV)
-			set_bit(RTW89_FLAG_UNPLUGGED, rtwdev->flags);
+			rtw89_usb_set_unplugged(rtwdev);
 		else if (ret < 0 && warn)
 			rtw89_warn(rtwdev,
 				   "usb %s%u 0x%x fail ret=%d value=0x%x attempt=%d\n",
@@ -68,7 +84,7 @@ static void __rtw89_usb_vendorreq(struct rtw89_dev *rtwdev, u32 addr,
 			memcpy(data, rtwusb->vendor_req_buf, len);
 
 		if (atomic_inc_return(&rtwusb->continual_io_error) > 4) {
-			set_bit(RTW89_FLAG_UNPLUGGED, rtwdev->flags);
+			rtw89_usb_set_unplugged(rtwdev);
 			break;
 		}
 	}
@@ -251,8 +267,12 @@ static void rtw89_usb_write_port_complete(struct urb *urb)
 	case -ENOENT:
 	case -ECONNRESET:
 		break;
+	case -ENODEV:
+	case -ESHUTDOWN:
+		rtw89_usb_set_unplugged(rtwdev);
+		break;
 	default:
-		set_bit(RTW89_FLAG_UNPLUGGED, rtwdev->flags);
+		rtw89_usb_set_unplugged(rtwdev);
 		break;
 	}
 
@@ -297,7 +317,7 @@ static int rtw89_usb_write_port(struct rtw89_dev *rtwdev, u8 ch_dma,
 	usb_free_urb(urb);
 
 	if (ret == -ENODEV)
-		set_bit(RTW89_FLAG_UNPLUGGED, rtwdev->flags);
+		rtw89_usb_set_unplugged(rtwdev);
 
 	return ret;
 }
@@ -549,7 +569,7 @@ static void rtw89_usb_rx_resubmit(struct rtw89_usb *rtwusb,
 		skb_queue_tail(&rtwusb->rx_free_queue, rxcb->rx_skb);
 
 		if (ret == -ENODEV)
-			set_bit(RTW89_FLAG_UNPLUGGED, rtwdev->flags);
+			rtw89_usb_set_unplugged(rtwdev);
 		else
 			rtw89_err(rtwdev, "Err sending rx data urb %d\n", ret);
 
@@ -603,17 +623,16 @@ static void rtw89_usb_read_port_complete(struct urb *urb)
 
 		rtw89_usb_rx_resubmit(rtwusb, rxcb, GFP_ATOMIC);
 	} else {
-		skb_queue_tail(&rtwusb->rx_free_queue, skb);
+		bool unplugged = atomic_inc_return(&rtwusb->continual_io_error) > 4;
 
-		if (atomic_inc_return(&rtwusb->continual_io_error) > 4)
-			set_bit(RTW89_FLAG_UNPLUGGED, rtwdev->flags);
+		skb_queue_tail(&rtwusb->rx_free_queue, skb);
 
 		switch (urb->status) {
 		case -EINVAL:
 		case -EPIPE:
 		case -ENODEV:
 		case -ESHUTDOWN:
-			set_bit(RTW89_FLAG_UNPLUGGED, rtwdev->flags);
+			unplugged = true;
 			break;
 		case -EPROTO:
 		case -EILSEQ:
@@ -630,6 +649,9 @@ static void rtw89_usb_read_port_complete(struct urb *urb)
 				  __func__, urb->status);
 			break;
 		}
+
+		if (unplugged)
+			rtw89_usb_set_unplugged(rtwdev);
 	}
 }
 
@@ -1090,6 +1112,8 @@ static int rtw89_usb_intf_init(struct rtw89_dev *rtwdev,
 	if (!rtwusb->vendor_req_buf)
 		return -ENOMEM;
 
+	atomic_set(&rtwusb->reset_queued, 0);
+	rtwusb->intf = intf;
 	rtwusb->udev = interface_to_usbdev(intf);
 
 	usb_set_intfdata(intf, rtwdev->hw);

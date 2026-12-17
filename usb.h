@@ -68,11 +68,13 @@ struct rtw89_usb_tx_ctrl_block {
 struct rtw89_usb {
 	struct rtw89_dev *rtwdev;
 	struct usb_device *udev;
+	struct usb_interface *intf;
 	const struct rtw89_usb_info *info;
 
 	__le32 *vendor_req_buf;
 
 	atomic_t continual_io_error;
+	atomic_t reset_queued;
 
 	u8 in_pipe[RTW89_MAX_BULKIN_NUM];
 	u8 out_pipe[RTW89_MAX_BULKOUT_NUM];
